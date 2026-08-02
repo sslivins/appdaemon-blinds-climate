@@ -133,6 +133,15 @@ class BlindsClimate(hass.Hass):
         self.window_azimuth = float(self.args.get("window_azimuth", 202.5))
         self.azimuth_half_width = float(self.args.get("azimuth_half_width", 75.0))
 
+        # --- Ambient illuminance gate (sun_block) --------------------------
+        # Only close `sun_block` covers for direct sun when it's actually
+        # bright out. On overcast days the SSW glass sees little solar gain, so
+        # closing just darkens the room for no benefit. If no entity is
+        # configured (or the reading is unavailable) we treat it as "bright" so
+        # behaviour falls back to the pure sun-geometry rule.
+        self.illuminance_entity = self.args.get("illuminance_entity")
+        self.sun_block_min_lux = float(self.args.get("sun_block_min_lux", 35000.0))
+
         # --- Season detection (from the DAY'S HIGH, not the live reading) --
         # Using the instantaneous outdoor temp misclassifies a hot summer NIGHT
         # (which cools below the cooling threshold) as heating/shoulder and
@@ -178,6 +187,8 @@ class BlindsClimate(hass.Hass):
         self._last_group_reason = {}
         # Log the "sun/away unavailable" idle reason only when it changes.
         self._last_idle_reason = None
+        # Log the sun_block bright/overcast state only when it flips.
+        self._last_bright = None
 
         # --- Triggers ------------------------------------------------------
         self.run_every(
@@ -187,6 +198,8 @@ class BlindsClimate(hass.Hass):
         )
         self.listen_state(self._on_event, self.away_entity)
         self.listen_state(self._on_event, self.sun_entity)  # sunrise/sunset
+        if self.illuminance_entity:
+            self.listen_state(self._on_event, self.illuminance_entity)
 
         self.log(
             "BlindsClimate initialised: %d group(s)/%d cover(s), away=%s, "
@@ -227,6 +240,19 @@ class BlindsClimate(hass.Hass):
         except (ValueError, TypeError):
             return None
 
+    def _is_bright(self):
+        """True if ambient light is at/above the sun_block lux gate.
+
+        No entity configured, or an unavailable/garbage reading, is treated as
+        bright so sun_block falls back to the pure sun-geometry behaviour.
+        """
+        if not self.illuminance_entity:
+            return True
+        lux = self._float_state(self.illuminance_entity)
+        if lux is None:
+            return True
+        return lux >= self.sun_block_min_lux
+
     def _idle(self, reason):
         if reason != self._last_idle_reason:
             self.log("Idle: %s", reason)
@@ -255,10 +281,23 @@ class BlindsClimate(hass.Hass):
         # Privacy morning floor: is it late enough to open privacy covers?
         privacy_open_allowed = self._privacy_open_allowed()
 
+        # Ambient brightness gate for sun_block (see _is_bright).
+        bright = self._is_bright()
+        if bright != self._last_bright:
+            if self.illuminance_entity:
+                lux = self._float_state(self.illuminance_entity)
+                self.log(
+                    "sun_block brightness gate: %s (lux=%s, threshold=%.0f)",
+                    "BRIGHT" if bright else "OVERCAST",
+                    "n/a" if lux is None else "%.0f" % lux,
+                    self.sun_block_min_lux,
+                )
+            self._last_bright = bright
+
         for g in self.groups:
             behavior = g["away"] if is_away else g["home"]
             desired, why = self._decide(
-                behavior, sun_up, in_arc, climate, privacy_open_allowed
+                behavior, sun_up, in_arc, climate, privacy_open_allowed, bright
             )
             reason = "%s/%s/%s: %s -> %s" % (
                 mode, g["name"], behavior, why,
@@ -387,7 +426,8 @@ class BlindsClimate(hass.Hass):
             return True
         return now >= self.privacy_open_not_before
 
-    def _decide(self, behavior, sun_up, in_arc, climate, privacy_open_allowed=True):
+    def _decide(self, behavior, sun_up, in_arc, climate,
+                privacy_open_allowed=True, bright=True):
         """Return (desired, why). desired is 'open'/'close' or None (no action)."""
         if behavior == "manual":
             return None, "manual (occupant controlled)"
@@ -400,8 +440,10 @@ class BlindsClimate(hass.Hass):
             return "open", "privacy: sun up, open for light"
 
         if behavior == "sun_block":
-            if in_arc:
+            if in_arc and bright:
                 return "close", "sun_block: direct sun on SSW glass"
+            if in_arc:
+                return "open", "sun_block: sun on glass but overcast (below lux gate)"
             return "open", "sun_block: no direct sun, open"
 
         if behavior == "climate":

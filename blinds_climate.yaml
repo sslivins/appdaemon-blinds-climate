@@ -73,6 +73,21 @@ blinds_climate:
   azimuth_half_width: 75.0
 
   # ======================================================================
+  # Ambient illuminance gate (sun_block only)
+  # ======================================================================
+  # sun_block covers only close for direct sun when it's genuinely bright out.
+  # On overcast days the SSW glass gets little solar gain, so closing just
+  # darkens the room. `illuminance_entity` is an outdoor lux sensor; when its
+  # reading is below `sun_block_min_lux` the covers stay OPEN even if the sun
+  # is geometrically on the glass. Remove `illuminance_entity` (or leave it
+  # unset) to fall back to the pure sun-geometry behaviour.
+  # Calibration (UniFi Protect sensor, 16-bit, ceiling 65535 lx): clear-sky
+  # midday pegs 61k-65535 lx; heavy overcast peaks ~13k lx. 35000 sits well
+  # between the two.
+  illuminance_entity: sensor.usl_environmental_illuminance_3
+  sun_block_min_lux: 35000
+
+  # ======================================================================
   # Season detection -- classified from the DAY'S HIGH, not the live reading.
   # (A hot summer NIGHT cools below the cooling threshold; using the live temp
   # would misread it as heating/shoulder and disable the night-purge.) The high
