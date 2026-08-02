@@ -1,0 +1,454 @@
+"""Blinds Climate - AppDaemon app (Black Diamond Lodge / Sun Peaks).
+
+Drives the interior Lutron window shades from sun position, season and
+home/away state, to save heating/cooling energy and manage comfort/privacy.
+
+Covers are organised into **groups**, and each group picks a **behavior**
+depending on whether the house is in AWAY or HOME mode:
+
+    climate    Seasonal energy logic (an XOR of "do we want heat?" and "is the
+               sun up / on the glass?"):
+                 Cooling season (hot out, AC running)
+                   * Day   -> CLOSE (block solar gain)
+                   * Night -> OPEN  (purge heat through the poor glass) -- only
+                              if inside is warmer than outside by a margin.
+                 Heating season (cold out)
+                   * Sun in SSW arc & up -> OPEN  (capture solar gain)
+                   * Otherwise           -> CLOSE (insulate)
+                 Shoulder season -> same as heating.
+
+    privacy    Open while the sun is up, close once it is down (so neighbours
+               can't see in after dark). Season-independent.
+
+    sun_block  Close when direct sun is on the SSW glass (sun up & within the
+               azimuth arc), open otherwise. Blocks glare/heat year-round.
+
+    manual     Do nothing -- leave those covers to the occupants.
+
+Typical setup: AWAY = ``climate`` for every group (whole-house energy mode),
+HOME = per-room comfort/privacy (e.g. kitchen=privacy, living/office=sun_block,
+bedrooms=manual).
+
+Season is classified from an **outdoor temperature** sensor (configurable),
+because the AC holds the *indoor* temperature roughly constant in summer.
+
+Everything -- entities, thresholds, the window azimuth and its arc half-width,
+and the group/behavior layout -- comes from ``blinds_climate.yaml``. A service
+call is only sent when a cover is not already in the desired position (no
+command spam). ``dry_run: true`` logs decisions without moving anything.
+"""
+
+import appdaemon.plugins.hass.hassapi as hass
+
+import datetime as _dt
+import time as _time
+
+
+VALID_BEHAVIORS = {"climate", "privacy", "sun_block", "manual"}
+
+
+def _parse_ts(v):
+    """Best-effort parse of an HA history timestamp -> epoch float, or None."""
+    if v is None:
+        return None
+    if isinstance(v, _dt.datetime):
+        return v.timestamp()
+    try:
+        s = str(v).replace("Z", "+00:00")
+        return _dt.datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+def _parse_hhmm(s):
+    """Parse 'HH:MM' -> datetime.time, or None if empty/invalid."""
+    if not s:
+        return None
+    try:
+        return _dt.datetime.strptime(str(s).strip(), "%H:%M").time()
+    except ValueError:
+        return None
+
+
+def _as_list(v):
+    if v is None:
+        return []
+    if isinstance(v, (list, tuple)):
+        return list(v)
+    return [v]
+
+
+def _angular_within(angle, center, half_width):
+    """True if `angle` is within +/- half_width of `center` (degrees, wrapping)."""
+    diff = abs((angle - center + 180.0) % 360.0 - 180.0)
+    return diff <= half_width
+
+
+class BlindsClimate(hass.Hass):
+
+    def initialize(self):
+        # --- Away gating ---------------------------------------------------
+        self.away_entity = self.args["away_entity"]
+        self.away_state = str(self.args.get("away_state", "on"))
+
+        # --- Groups (each: covers + home/away behavior) --------------------
+        self.groups = []
+        raw_groups = self.args.get("groups")
+        if raw_groups:
+            for g in raw_groups:
+                self.groups.append(
+                    {
+                        "name": str(g.get("name", "group")),
+                        "covers": _as_list(g.get("covers")),
+                        "home": str(g.get("home_behavior", "manual")),
+                        "away": str(g.get("away_behavior", "climate")),
+                    }
+                )
+        else:
+            # Backward-compat: a flat `covers:` list => one climate group.
+            self.groups.append(
+                {
+                    "name": "all",
+                    "covers": _as_list(self.args.get("covers")),
+                    "home": "manual",
+                    "away": "climate",
+                }
+            )
+        # Validate behaviors; unknown -> manual (safe no-op).
+        for g in self.groups:
+            for role in ("home", "away"):
+                if g[role] not in VALID_BEHAVIORS:
+                    self.log(
+                        "Group %s: invalid %s_behavior '%s' -> manual",
+                        g["name"], role, g[role], level="WARNING",
+                    )
+                    g[role] = "manual"
+        total_covers = sum(len(g["covers"]) for g in self.groups)
+        if total_covers == 0:
+            self.log("No covers configured -- nothing to control.", level="WARNING")
+
+        # --- Sun / geometry ------------------------------------------------
+        self.sun_entity = self.args.get("sun_entity", "sun.sun")
+        self.sun_down_elevation = float(self.args.get("sun_down_elevation", 0.0))
+        self.window_azimuth = float(self.args.get("window_azimuth", 202.5))
+        self.azimuth_half_width = float(self.args.get("azimuth_half_width", 75.0))
+
+        # --- Season detection (from the DAY'S HIGH, not the live reading) --
+        # Using the instantaneous outdoor temp misclassifies a hot summer NIGHT
+        # (which cools below the cooling threshold) as heating/shoulder and
+        # would disable the night-purge. Instead we classify from the day's
+        # high = max(forecast high, highest reading in the last N hours,
+        # current reading).
+        self.outdoor_temp_entity = self.args["outdoor_temp_entity"]
+        self.cooling_above_c = float(self.args.get("cooling_above_c", 22.0))
+        self.heating_below_c = float(self.args.get("heating_below_c", 12.0))
+        self.season_lookback_hours = float(self.args.get("season_lookback_hours", 24))
+        self.forecast_high_entity = self.args.get(
+            "forecast_high_entity", "weather.forecast_home"
+        )
+        # Rolling (epoch, temp) samples of the outdoor sensor -> observed high.
+        self._temp_samples = []
+        self._seed_observed_high_from_history()
+        # Cached forecast high (value, epoch fetched).
+        self._forecast_cache = (None, 0.0)
+
+        # --- Night purge (cooling season, at night) ------------------------
+        self.indoor_temp_entity = self.args.get("indoor_temp_entity")
+        self.night_purge_min_delta_c = float(
+            self.args.get("night_purge_min_delta_c", 2.0)
+        )
+
+        # --- Privacy morning floor -----------------------------------------
+        # Don't open `privacy` covers before this local time even if the sun is
+        # already up (a 4:30am summer sunrise shouldn't fling them open). Set to
+        # null to disable the floor.
+        self.privacy_open_not_before = _parse_hhmm(
+            self.args.get("privacy_open_not_before", "07:00")
+        )
+
+        # --- Behaviour -----------------------------------------------------
+        self.evaluate_interval_minutes = float(
+            self.args.get("evaluate_interval_minutes", 10)
+        )
+        self.dry_run = bool(self.args.get("dry_run", False))
+
+        # Remember the last desired action per cover so we only act on change.
+        self._last_desired = {}
+        # Log a group's reason line only when it changes.
+        self._last_group_reason = {}
+        # Log the "sun/away unavailable" idle reason only when it changes.
+        self._last_idle_reason = None
+
+        # --- Triggers ------------------------------------------------------
+        self.run_every(
+            self._on_timer,
+            "now+5",
+            self.evaluate_interval_minutes * 60,
+        )
+        self.listen_state(self._on_event, self.away_entity)
+        self.listen_state(self._on_event, self.sun_entity)  # sunrise/sunset
+
+        self.log(
+            "BlindsClimate initialised: %d group(s)/%d cover(s), away=%s, "
+            "outdoor=%s, azimuth=%.1f+/-%.1f, cool>=%.1f heat<=%.1f, dry_run=%s",
+            len(self.groups),
+            total_covers,
+            self.away_entity,
+            self.outdoor_temp_entity,
+            self.window_azimuth,
+            self.azimuth_half_width,
+            self.cooling_above_c,
+            self.heating_below_c,
+            self.dry_run,
+        )
+        self.evaluate()
+
+    # -- trigger shims -------------------------------------------------------
+    def _on_timer(self, kwargs):
+        self.evaluate()
+
+    def _on_event(self, entity, attribute, old, new, kwargs):
+        self.evaluate()
+
+    # -- helpers -------------------------------------------------------------
+    def _float_state(self, entity):
+        try:
+            v = self.get_state(entity)
+            if v in (None, "unknown", "unavailable", ""):
+                return None
+            return float(v)
+        except (ValueError, TypeError):
+            return None
+
+    def _float_state_attr(self, entity, attr):
+        try:
+            v = self.get_state(entity, attribute=attr)
+            return None if v is None else float(v)
+        except (ValueError, TypeError):
+            return None
+
+    def _idle(self, reason):
+        if reason != self._last_idle_reason:
+            self.log("Idle: %s", reason)
+            self._last_idle_reason = reason
+
+    # -- core decision -------------------------------------------------------
+    def evaluate(self, *_):
+        is_away = str(self.get_state(self.away_entity)) == self.away_state
+        mode = "away" if is_away else "home"
+
+        # Sun geometry (needed by every behavior except manual).
+        elevation = self._float_state_attr(self.sun_entity, "elevation")
+        azimuth = self._float_state_attr(self.sun_entity, "azimuth")
+        if elevation is None or azimuth is None:
+            self._idle("sun elevation/azimuth unavailable")
+            return
+        sun_up = elevation > self.sun_down_elevation
+        in_arc = sun_up and _angular_within(
+            azimuth, self.window_azimuth, self.azimuth_half_width
+        )
+        self._last_idle_reason = None
+
+        # Season context (only needed by the climate behavior); computed once.
+        climate = self._climate_context()
+
+        # Privacy morning floor: is it late enough to open privacy covers?
+        privacy_open_allowed = self._privacy_open_allowed()
+
+        for g in self.groups:
+            behavior = g["away"] if is_away else g["home"]
+            desired, why = self._decide(
+                behavior, sun_up, in_arc, climate, privacy_open_allowed
+            )
+            reason = "%s/%s/%s: %s -> %s" % (
+                mode, g["name"], behavior, why,
+                desired.upper() if desired else "no-op",
+            )
+            if self._last_group_reason.get(g["name"]) != reason:
+                self.log(
+                    "[%s] group=%s behavior=%s | %s | outdoor=%.1fC dayhigh=%.1fC "
+                    "elev=%.1f az=%.1f in_arc=%s -> %s",
+                    mode, g["name"], behavior, why,
+                    climate["outdoor"] if climate else float("nan"),
+                    climate["high"] if climate else float("nan"),
+                    elevation, azimuth, in_arc,
+                    desired.upper() if desired else "NO-OP",
+                )
+                self._last_group_reason[g["name"]] = reason
+            if desired:
+                self._apply(desired, g["covers"])
+
+    def _climate_context(self):
+        outdoor = self._float_state(self.outdoor_temp_entity)
+        if outdoor is None:
+            return None
+        # Record the live reading for the rolling observed-high window.
+        self._temp_samples.append((_time.time(), outdoor))
+        # Classify the SEASON from the day's high, not the live reading.
+        high = self._season_high(outdoor)
+        if high >= self.cooling_above_c:
+            season = "cooling"
+        elif high <= self.heating_below_c:
+            season = "heating"
+        else:
+            season = "shoulder"
+        return {"outdoor": outdoor, "high": high, "season": season}
+
+    def _season_high(self, outdoor_now):
+        """max(current, observed high over lookback, forecast high)."""
+        vals = [outdoor_now]
+        obs = self._observed_high()
+        if obs is not None:
+            vals.append(obs)
+        fc = self._forecast_high()
+        if fc is not None:
+            vals.append(fc)
+        return max(vals)
+
+    def _observed_high(self):
+        cutoff = _time.time() - self.season_lookback_hours * 3600.0
+        self._temp_samples = [(t, v) for (t, v) in self._temp_samples if t >= cutoff]
+        if not self._temp_samples:
+            return None
+        return max(v for (_, v) in self._temp_samples)
+
+    def _seed_observed_high_from_history(self):
+        """Backfill the observed-high window from HA history (survives restarts)."""
+        try:
+            data = self.get_history(
+                entity_id=self.outdoor_temp_entity,
+                days=max(1, int(round(self.season_lookback_hours / 24.0))),
+            )
+        except Exception as e:  # noqa: BLE001
+            self.log("Season history seed failed: %s", e, level="WARNING")
+            return
+        rows = []
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, list):
+                    rows.extend(item)
+                elif isinstance(item, dict):
+                    rows.append(item)
+        cutoff = _time.time() - self.season_lookback_hours * 3600.0
+        seeded = 0
+        for d in rows:
+            if not isinstance(d, dict):
+                continue
+            try:
+                v = float(d.get("state"))
+            except (TypeError, ValueError):
+                continue
+            ts = _parse_ts(d.get("last_changed") or d.get("last_updated"))
+            if ts is None:
+                ts = _time.time()
+            if ts >= cutoff:
+                self._temp_samples.append((ts, v))
+                seeded += 1
+        if seeded:
+            self.log(
+                "Season seed: %d history sample(s), observed high=%.1fC",
+                seeded, self._observed_high(),
+            )
+
+    def _forecast_high(self):
+        """Today's forecast high from a weather entity (cached ~1h). None if n/a."""
+        if not self.forecast_high_entity:
+            return None
+        val, fetched = self._forecast_cache
+        if _time.time() - fetched < 3600.0:
+            return val
+        high = None
+        try:
+            resp = self.call_service(
+                "weather/get_forecasts",
+                entity_id=self.forecast_high_entity,
+                type="daily",
+                return_result=True,
+            )
+            fc = None
+            if isinstance(resp, dict):
+                ent = resp.get(self.forecast_high_entity, resp)
+                if isinstance(ent, dict):
+                    fc = ent.get("forecast")
+            if fc:
+                high = float(fc[0].get("temperature"))
+        except Exception as e:  # noqa: BLE001
+            self.log("Forecast high fetch failed: %s", e, level="DEBUG")
+        self._forecast_cache = (high, _time.time())
+        return high
+
+    def _privacy_open_allowed(self):
+        """False if a morning floor is set and the local time is before it."""
+        if self.privacy_open_not_before is None:
+            return True
+        try:
+            now = self.time()  # AppDaemon: current local datetime.time()
+        except Exception:
+            return True
+        return now >= self.privacy_open_not_before
+
+    def _decide(self, behavior, sun_up, in_arc, climate, privacy_open_allowed=True):
+        """Return (desired, why). desired is 'open'/'close' or None (no action)."""
+        if behavior == "manual":
+            return None, "manual (occupant controlled)"
+
+        if behavior == "privacy":
+            if not sun_up:
+                return "close", "privacy: sun down, close for privacy"
+            if not privacy_open_allowed:
+                return "close", "privacy: before morning open floor, stay closed"
+            return "open", "privacy: sun up, open for light"
+
+        if behavior == "sun_block":
+            if in_arc:
+                return "close", "sun_block: direct sun on SSW glass"
+            return "open", "sun_block: no direct sun, open"
+
+        if behavior == "climate":
+            if climate is None:
+                return None, "climate: outdoor temp unavailable"
+            season = climate["season"]
+            outdoor = climate["outdoor"]
+            if season == "cooling":
+                if sun_up:
+                    return "close", "cooling+day: block solar gain"
+                if self._night_purge_helpful(outdoor):
+                    return "open", "cooling+night: purge heat through glass"
+                return "close", "cooling+night: nothing to purge"
+            # heating AND shoulder both use the heating rule: grab SSW solar
+            # gain when the sun is on the glass, otherwise insulate.
+            if in_arc:
+                return "open", "%s: sun in SSW arc, capture gain" % season
+            return "close", "%s: insulate (sun not on glass)" % season
+
+        return None, "unknown behavior"
+
+    def _night_purge_helpful(self, outdoor):
+        # If no indoor sensor configured, always purge at night in cooling.
+        if not self.indoor_temp_entity:
+            return True
+        indoor = self._float_state(self.indoor_temp_entity)
+        if indoor is None:
+            return True  # unknown -> don't block the purge
+        return (indoor - outdoor) >= self.night_purge_min_delta_c
+
+    # -- actuation -----------------------------------------------------------
+    def _apply(self, desired, covers):
+        service = "cover/open_cover" if desired == "open" else "cover/close_cover"
+        for cover in covers:
+            if self._last_desired.get(cover) == desired and self._already(cover, desired):
+                continue
+            self._last_desired[cover] = desired
+            if self.dry_run:
+                self.log("[dry_run] would %s %s", desired, cover)
+                continue
+            self.log("%s %s", desired, cover)
+            self.call_service(service, entity_id=cover)
+
+    def _already(self, cover, desired):
+        """Best-effort check that the cover is already in the desired position."""
+        state = str(self.get_state(cover))
+        pos = self._float_state_attr(cover, "current_position")
+        if desired == "open":
+            return state == "open" or (pos is not None and pos >= 99)
+        return state == "closed" or (pos is not None and pos <= 1)

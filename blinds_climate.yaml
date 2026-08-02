@@ -1,0 +1,121 @@
+blinds_climate:
+  module: blinds_climate
+  class: BlindsClimate
+  log: blinds_climate_log
+
+  # ======================================================================
+  # Away gating -- the app ONLY moves blinds while this boolean is on, so it
+  # never fights you when you're in the house.
+  # ======================================================================
+  away_entity: input_boolean.home_away_mode_enabled
+  away_state: "on"
+
+  # ======================================================================
+  # ======================================================================
+  # Groups -- each group is a set of covers plus a BEHAVIOR to use in AWAY mode
+  # and one to use in HOME mode. Behaviors:
+  #   climate    seasonal energy logic (block/collect solar gain, night purge)
+  #   privacy    open while the sun is up, close once it's down
+  #   sun_block  close when direct sun is on the SSW glass, else open
+  #   manual     do nothing (leave those covers to the occupants)
+  #
+  # Current setup: AWAY = whole-house energy mode (climate everywhere);
+  # HOME = per-room comfort/privacy.
+  # NOTE: the 5 Somfy DECK roller shades are intentionally excluded (outdoor,
+  # Pico-controlled).
+  # ======================================================================
+  groups:
+    - name: kitchen            # privacy: neighbour can see in after dark
+      home_behavior: privacy
+      away_behavior: climate
+      covers:
+        - cover.kitchen_left_window
+        - cover.kitchen_right_window
+        - cover.basement_game_area_small_window
+
+    - name: living_office      # SSW glass: block direct-sun glare when home
+      home_behavior: sun_block
+      away_behavior: climate
+      covers:
+        - cover.living_room_large_window_shade
+        - cover.living_room_small_window
+        - cover.office_large_window_shades
+        - cover.office_small_window
+
+    - name: bedrooms           # occupant-controlled when home
+      home_behavior: manual
+      away_behavior: climate
+      covers:
+        - cover.master_bedroom_large_window_shade
+        - cover.master_bedroom_window_24
+        - cover.master_bedroom_window_24_1
+        - cover.master_bedroom_window_25
+        - cover.master_bedroom_window_25_1
+        - cover.master_bedroom_window_26
+        - cover.basement_master_bedroom_large_window_shade
+        - cover.basement_master_bedroom_small_shades
+        - cover.double_bunk_room_bedroom_shades
+        - cover.queen_and_bunk_bedroom_window_shade
+
+  # ======================================================================
+  # Sun geometry
+  # ======================================================================
+  sun_entity: sun.sun
+  # Below this solar elevation is treated as "sun down" (night). 0 = horizon;
+  # use a small positive value (e.g. 3-5) if a ridge blocks the low sun.
+  sun_down_elevation: 0.0
+  # Compass direction the glass faces, degrees (N=0, E=90, S=180, W=270).
+  # SSW = 202.5. TWEAK THIS once measured (phone compass pointed out the glass,
+  # or the outward wall bearing in Google Maps satellite view).
+  window_azimuth: 202.5
+  # Direct sun is considered "on the glass" when the sun's azimuth is within
+  # +/- this many degrees of window_azimuth. 75 => arc of 127.5..277.5.
+  azimuth_half_width: 75.0
+
+  # ======================================================================
+  # Season detection -- classified from the DAY'S HIGH, not the live reading.
+  # (A hot summer NIGHT cools below the cooling threshold; using the live temp
+  # would misread it as heating/shoulder and disable the night-purge.) The high
+  # used = max(forecast high, highest reading in the last `season_lookback_hours`,
+  # current reading). Trusted outdoor sensors at BDL:
+  #   sensor.aeco_1988_outdoor_temperature      <- DEFAULT, accurate (HBX/AECO)
+  #   sensor.generac_2440728_outdoor_temperature_2  accurate air temp BUT sits
+  #       in a metal enclosure that retains heat -> reads a bit HIGH
+  #   sensor.usl_environmental_temperature_3    accurate BUT direct sun hits it
+  #       at times -> reads a bit HIGH
+  # NOTE: do NOT use sensor.outdoor_kitchen_sensor_temperature -- that's the
+  # OTHER house.
+  # ======================================================================
+  outdoor_temp_entity: sensor.aeco_1988_outdoor_temperature
+  cooling_above_c: 22.0   # day-high >= this  => cooling behaviour
+  heating_below_c: 12.0   # day-high <= this  => heating behaviour
+                          # between the two   => shoulder (acts like heating)
+  season_lookback_hours: 24     # window for the observed daily high
+  # Weather entity to read today's forecast high from (via weather.get_forecasts).
+  # Keeps "cooling" active even right after a restart on a hot night. null to skip.
+  forecast_high_entity: weather.forecast_home
+
+  # ======================================================================
+  # Night purge (cooling season, after sun-down): only open to dump heat if the
+  # inside is actually warmer than outside by at least this many degrees.
+  # Set indoor_temp_entity to null to always purge at night in cooling season.
+  # ======================================================================
+  indoor_temp_entity: sensor.main_floor_temperature
+  night_purge_min_delta_c: 2.0
+
+  # ======================================================================
+  # Privacy morning floor -- don't OPEN the `privacy` covers (kitchen + game
+  # area) before this local time, even if the sun is already up. Summer sunrise
+  # can be ~04:30, which is too early to expose the house. Set to null to
+  # disable. (Only affects the privacy behavior; sun_block/climate ignore it.)
+  # ======================================================================
+  privacy_open_not_before: "07:00"
+
+  # ======================================================================
+  # Behaviour
+  # ======================================================================
+  # Re-evaluate on this cadence (minutes) in addition to away/sunrise/sunset
+  # events -- this is what catches the sun entering/leaving the SSW arc.
+  evaluate_interval_minutes: 10
+  # Set true to log every decision WITHOUT moving any blinds (safe testing).
+  dry_run: false
