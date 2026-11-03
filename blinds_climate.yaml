@@ -42,16 +42,43 @@ blinds_climate:
         - cover.office_large_window_shades
         - cover.office_small_window
 
-    - name: bedrooms           # occupant-controlled when home
+    # Master 1 (upper floor) -- split by facade so each set of glass tracks
+    # the sun on ITS wall. Bearings from Willms drawings A1 (north arrow) + A5
+    # (window tags), cross-checked against Valley Dr in OSM (~5 deg agreement).
+    # Half-width 75 => sun must be >=15 deg off grazing before it counts.
+    - name: master_sw          # window 23 (10'x5'6") + 23.1 raker, faces SW
       home_behavior: manual
       away_behavior: climate
+      window_azimuth: 229.0
+      azimuth_half_width: 75.0
       covers:
         - cover.master_bedroom_large_window_shade
+
+    - name: master_nw          # windows 24/24.1/25/25.1, face NW (afternoon only)
+      home_behavior: manual
+      away_behavior: climate
+      window_azimuth: 319.0
+      azimuth_half_width: 75.0
+      min_elevation: 5.0       # winter sun only reaches this arc at sunset
+      covers:
         - cover.master_bedroom_window_24
         - cover.master_bedroom_window_24_1
         - cover.master_bedroom_window_25
         - cover.master_bedroom_window_25_1
+
+    - name: master_ne          # window 26 (desk nook), faces NE; valley blocks
+      home_behavior: manual    # low morning sun, so in winter it stays closed
+      away_behavior: climate
+      window_azimuth: 49.0
+      azimuth_half_width: 75.0
+      min_elevation: 10.0
+      covers:
         - cover.master_bedroom_window_26
+
+    - name: bedrooms           # occupant-controlled when home (facades not yet
+      home_behavior: manual    # mapped -> global SSW geometry)
+      away_behavior: climate
+      covers:
         - cover.basement_master_bedroom_large_window_shade
         - cover.basement_master_bedroom_small_shades
         - cover.double_bunk_room_bedroom_shades
@@ -65,6 +92,7 @@ blinds_climate:
   # use a small positive value (e.g. 3-5) if a ridge blocks the low sun.
   sun_down_elevation: 0.0
   # Compass direction the glass faces, degrees (N=0, E=90, S=180, W=270).
+  # Default for groups that don't set their own window_azimuth.
   # SSW = 202.5. TWEAK THIS once measured (phone compass pointed out the glass,
   # or the outward wall bearing in Google Maps satellite view).
   window_azimuth: 202.5
@@ -86,6 +114,19 @@ blinds_climate:
   # between the two.
   illuminance_entity: sensor.usl_environmental_illuminance_3
   sun_block_min_lux: 35000
+
+  # ======================================================================
+  # Cloud gate (climate behavior, heating/shoulder only)
+  # ======================================================================
+  # Only open to "capture gain" when the sky is clear enough for real direct
+  # sun; under heavy overcast the glass loses more heat than it gains, so the
+  # covers stay closed. The USL lux sensor can't be used for this: it is
+  # shaded until mid-afternoon (mornings peak 5-15k lx sunny or not; see
+  # 2026-10-24..11-03 history). met.no cloud_coverage is used instead.
+  # Remove heating_cloud_entity to fall back to pure sun geometry.
+  heating_cloud_entity: weather.forecast_home
+  heating_cloud_attribute: cloud_coverage
+  heating_max_cloud_pct: 75
 
   # ======================================================================
   # Season detection -- classified from the DAY'S HIGH, not the live reading.

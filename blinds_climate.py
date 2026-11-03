@@ -13,8 +13,8 @@ depending on whether the house is in AWAY or HOME mode:
                    * Night -> OPEN  (purge heat through the poor glass) -- only
                               if inside is warmer than outside by a margin.
                  Heating season (cold out)
-                   * Sun in SSW arc & up -> OPEN  (capture solar gain)
-                   * Otherwise           -> CLOSE (insulate)
+                   * Sun on the group's glass & clear sky -> OPEN (capture gain)
+                   * Otherwise                            -> CLOSE (insulate)
                  Shoulder season -> same as heating.
 
     privacy    Open while the sun is up, close once it is down (so neighbours
@@ -33,7 +33,9 @@ Season is classified from an **outdoor temperature** sensor (configurable),
 because the AC holds the *indoor* temperature roughly constant in summer.
 
 Everything -- entities, thresholds, the window azimuth and its arc half-width,
-and the group/behavior layout -- comes from ``blinds_climate.yaml``. A service
+and the group/behavior layout -- comes from ``blinds_climate.yaml``. Each group
+may override ``window_azimuth``, ``azimuth_half_width`` and ``min_elevation``
+so covers on different facades track the sun on their own glass. A service
 call is only sent when a cover is not already in the desired position (no
 command spam). ``dry_run: true`` logs decisions without moving anything.
 """
@@ -111,6 +113,10 @@ class BlindsClimate(hass.Hass):
                         "covers": _as_list(g.get("covers")),
                         "home": str(g.get("home_behavior", "manual")),
                         "away": str(g.get("away_behavior", "climate")),
+                        # Per-group facade geometry; None => global default.
+                        "window_azimuth": g.get("window_azimuth"),
+                        "azimuth_half_width": g.get("azimuth_half_width"),
+                        "min_elevation": g.get("min_elevation"),
                     }
                 )
         else:
@@ -141,6 +147,32 @@ class BlindsClimate(hass.Hass):
         self.sun_down_elevation = float(self.args.get("sun_down_elevation", 0.0))
         self.window_azimuth = float(self.args.get("window_azimuth", 202.5))
         self.azimuth_half_width = float(self.args.get("azimuth_half_width", 75.0))
+        # Resolve each group's facade geometry (falls back to the globals).
+        for g in self.groups:
+            g["window_azimuth"] = float(
+                self.window_azimuth if g["window_azimuth"] is None else g["window_azimuth"]
+            )
+            g["azimuth_half_width"] = float(
+                self.azimuth_half_width if g["azimuth_half_width"] is None
+                else g["azimuth_half_width"]
+            )
+            g["min_elevation"] = float(
+                self.sun_down_elevation if g["min_elevation"] is None
+                else g["min_elevation"]
+            )
+
+        # --- Cloud gate (climate heating/shoulder) -------------------------
+        # Only open climate covers to "capture gain" when the sky is clear
+        # enough for real direct sun; under heavy overcast the glass loses
+        # more heat than the diffuse light brings in, so stay closed. Unset or
+        # unavailable => treated as clear (pure sun-geometry behaviour).
+        self.heating_cloud_entity = self.args.get("heating_cloud_entity")
+        self.heating_cloud_attribute = self.args.get(
+            "heating_cloud_attribute", "cloud_coverage"
+        )
+        self.heating_max_cloud_pct = float(
+            self.args.get("heating_max_cloud_pct", 75.0)
+        )
 
         # --- Ambient illuminance gate (sun_block) --------------------------
         # Only close `sun_block` covers for direct sun when it's actually
@@ -223,6 +255,8 @@ class BlindsClimate(hass.Hass):
         self._last_idle_reason = None
         # Log the sun_block bright/overcast state only when it flips.
         self._last_bright = None
+        # Log the heating cloud-gate state only when it flips.
+        self._last_clear = None
 
         # --- Triggers ------------------------------------------------------
         self.run_every(
@@ -332,6 +366,22 @@ class BlindsClimate(hass.Hass):
             return True
         return lux >= self.sun_block_min_lux
 
+    def _cloud_pct(self):
+        if not self.heating_cloud_entity:
+            return None
+        if self.heating_cloud_attribute:
+            return self._float_state_attr(
+                self.heating_cloud_entity, self.heating_cloud_attribute
+            )
+        return self._float_state(self.heating_cloud_entity)
+
+    def _is_clear(self):
+        """True if cloud cover allows useful direct solar gain (heating gate)."""
+        pct = self._cloud_pct()
+        if pct is None:
+            return True
+        return pct <= self.heating_max_cloud_pct
+
     def _idle(self, reason):
         if reason != self._last_idle_reason:
             self.log("Idle: %s", reason)
@@ -349,9 +399,6 @@ class BlindsClimate(hass.Hass):
             self._idle("sun elevation/azimuth unavailable")
             return
         sun_up = elevation > self.sun_down_elevation
-        in_arc = sun_up and _angular_within(
-            azimuth, self.window_azimuth, self.azimuth_half_width
-        )
         self._last_idle_reason = None
 
         # Season context (only needed by the climate behavior); computed once.
@@ -373,10 +420,29 @@ class BlindsClimate(hass.Hass):
                 )
             self._last_bright = bright
 
+        clear = self._is_clear()
+        if clear != self._last_clear:
+            if self.heating_cloud_entity:
+                pct = self._cloud_pct()
+                self.log(
+                    "heating cloud gate: %s (cloud=%s, max=%.0f%%)",
+                    "CLEAR" if clear else "OVERCAST",
+                    "n/a" if pct is None else "%.0f%%" % pct,
+                    self.heating_max_cloud_pct,
+                )
+            self._last_clear = clear
+
         for g in self.groups:
             behavior = g["away"] if is_away else g["home"]
+            in_arc = (
+                elevation > max(self.sun_down_elevation, g["min_elevation"])
+                and _angular_within(
+                    azimuth, g["window_azimuth"], g["azimuth_half_width"]
+                )
+            )
             desired, why = self._decide(
-                behavior, sun_up, in_arc, climate, privacy_open_allowed, bright
+                behavior, sun_up, in_arc, climate, privacy_open_allowed, bright,
+                clear,
             )
             reason = "%s/%s/%s: %s -> %s" % (
                 mode, g["name"], behavior, why,
@@ -559,7 +625,7 @@ class BlindsClimate(hass.Hass):
         return now >= self.privacy_open_not_before
 
     def _decide(self, behavior, sun_up, in_arc, climate,
-                privacy_open_allowed=True, bright=True):
+                privacy_open_allowed=True, bright=True, clear=True):
         """Return (desired, why). desired is 'open'/'close' or None (no action)."""
         if behavior == "manual":
             return None, "manual (occupant controlled)"
@@ -589,10 +655,12 @@ class BlindsClimate(hass.Hass):
                 if self._night_purge_helpful(outdoor):
                     return "open", "cooling+night: purge heat through glass"
                 return "close", "cooling+night: nothing to purge"
-            # heating AND shoulder both use the heating rule: grab SSW solar
-            # gain when the sun is on the glass, otherwise insulate.
+            # heating AND shoulder both use the heating rule: grab solar gain
+            # when the sun is on this group's glass, otherwise insulate.
+            if in_arc and clear:
+                return "open", "%s: sun on glass, capture gain" % season
             if in_arc:
-                return "open", "%s: sun in SSW arc, capture gain" % season
+                return "close", "%s: sun on glass but overcast, insulate" % season
             return "close", "%s: insulate (sun not on glass)" % season
 
         return None, "unknown behavior"

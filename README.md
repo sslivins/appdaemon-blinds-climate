@@ -22,7 +22,7 @@ differs from the last one it sent (so it never spams the Lutron hub).
 
 | Behaviour | What it does |
 | --- | --- |
-| `climate` | Manage solar heat gain from the **day's high** (not the live temp). In the **cooling** season, block sun during the day and (optionally) night-purge heat through the glass; in **heating**/**shoulder**, capture SSW solar gain when the sun is on the glass and insulate otherwise. |
+| `climate` | Manage solar heat gain from the **day's high** (not the live temp). In the **cooling** season, block sun during the day and (optionally) night-purge heat through the glass; in **heating**/**shoulder**, capture solar gain when the sun is on that group's glass and the sky is clear enough, and insulate otherwise. |
 | `privacy` | Open when the sun is up (after a configurable morning floor so a 4:30 am sunrise doesn't fling them open), close when the sun is down. |
 | `sun_block` | Close when direct sun is on the SSW glass **and it's genuinely bright out** (see the illuminance gate below); otherwise stay open. |
 | `manual` | Never touched — fully occupant-controlled. |
@@ -32,6 +32,19 @@ differs from the last one it sent (so it never spams the Lutron hub).
 Direct sun is "on the glass" when the sun is up **and** its azimuth is within
 `azimuth_half_width` degrees of `window_azimuth`. With the defaults
 (`202.5 ± 75`) that's a 127.5°–277.5° arc.
+
+Each group can override `window_azimuth`, `azimuth_half_width` and
+`min_elevation` (sun must also be above this, e.g. to clear a ridge) so covers
+on different facades track the sun on *their* glass. The upper master bedroom is
+split this way (SW 229°, NW 319°, NE 49°, bearings from the Willms drawings A1/A5).
+
+### Cloud gate (climate, heating/shoulder)
+
+In heating/shoulder the `climate` behaviour opens to capture solar gain only if
+`heating_cloud_entity` (default attribute `cloud_coverage`, e.g. met.no
+`weather.forecast_home`) is at or below `heating_max_cloud_pct`; under heavier
+overcast the covers stay closed to insulate. Unset/unavailable => treated as
+clear. The lux sensor isn't used here because it's shaded until mid-afternoon.
 
 ### Ambient illuminance gate (sun_block)
 
@@ -93,7 +106,7 @@ The shipped config documents every key inline. The headline ones:
 
 | Key | What it is |
 | --- | --- |
-| `groups` | List of `{name, covers, home_behavior, away_behavior}`. |
+| `groups` | List of `{name, covers, home_behavior, away_behavior}`, plus optional per-group `window_azimuth`/`azimuth_half_width`/`min_elevation`. |
 | `away_entity` | Entity whose `on` state means "away". |
 | `outdoor_temp_entity` | Outdoor temperature sensor for season detection. |
 | `forecast_high_entity` | Weather entity supplying the forecast daily high. |
@@ -101,6 +114,7 @@ The shipped config documents every key inline. The headline ones:
 | `window_azimuth` / `azimuth_half_width` | SSW glass bearing + half-arc for "sun on the glass". |
 | `illuminance_entity` | Outdoor lux sensor gating `sun_block` closes (optional). |
 | `sun_block_min_lux` | Brightness threshold for that gate (default 35000). |
+| `heating_cloud_entity` / `heating_max_cloud_pct` | Cloud-cover gate for heating "capture gain" opens (optional, default max 75%). |
 | `cooling_above_c` / `heating_below_c` | Season thresholds off the day's high. |
 | `privacy_open_not_before` | Morning floor before which `privacy` covers stay closed. |
 | `evaluate_interval_minutes` | Re-evaluation cadence (default 10). |
