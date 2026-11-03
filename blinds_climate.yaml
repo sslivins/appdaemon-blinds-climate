@@ -33,9 +33,9 @@ blinds_climate:
         - cover.kitchen_right_window
         - cover.basement_game_area_small_window
 
-    - name: living_office      # SSW glass: block direct-sun glare when home
-      home_behavior: sun_block
-      away_behavior: climate
+    - name: living_office       # occupant-controlled when home (was sun_block;
+      home_behavior: manual     # sun_block reopened shades after dark, overriding
+      away_behavior: climate    # a manual close -- see 2026-09-23)
       covers:
         - cover.living_room_large_window_shade
         - cover.living_room_small_window
@@ -92,16 +92,44 @@ blinds_climate:
   # (A hot summer NIGHT cools below the cooling threshold; using the live temp
   # would misread it as heating/shoulder and disable the night-purge.) The high
   # used = max(forecast high, highest reading in the last `season_lookback_hours`,
-  # current reading). Trusted outdoor sensors at BDL:
-  #   sensor.aeco_1988_outdoor_temperature      <- DEFAULT, accurate (HBX/AECO)
-  #   sensor.generac_2440728_outdoor_temperature_2  accurate air temp BUT sits
-  #       in a metal enclosure that retains heat -> reads a bit HIGH
-  #   sensor.usl_environmental_temperature_3    accurate BUT direct sun hits it
-  #       at times -> reads a bit HIGH
-  # NOTE: do NOT use sensor.outdoor_kitchen_sensor_temperature -- that's the
-  # OTHER house.
+  # current reading).
+  #
+  # OUTDOOR TEMPERATURE IS A MEDIAN ACROSS SENSORS (changed 2026-09-27).
+  # Previously this read sensor.aeco_1988_outdoor_temperature alone, which the
+  # old comment here described as the accurate one. Measurement says otherwise:
+  # on 2026-09-26 it ramped 7.8C -> 23.8C between 11:00 and 14:00 and collapsed
+  # back to 13.6C by 15:00, while every other outdoor sensor peaked at 12-18C.
+  # That is solar loading, not air temperature -- but it pushed the day-high
+  # over cooling_above_c (22.0) and put the house in "cooling", so the blinds
+  # closed to block solar gain on a morning that was actually 4.9C.
+  #
+  # Solar loading is a ONE-SIDED error: a sun-hit sensor reads high, never low.
+  # So these are combined with a MEDIAN, not an average -- an average inherits
+  # the bias, a median outvotes the affected sensor no matter how far off it is.
+  # The day's high is then the max over time OF THE MEDIAN SERIES (taking each
+  # sensor's own max first would let the spike back in).
+  #
+  # Measured 24h highs on 2026-09-26: aeco 23.8 / usl 18.4 / hp1 16.0 /
+  # hp2 14.0 / generac 12.2. Median of all = 14.0 -> "shoulder" (correct).
+  #
+  # NOTE: do NOT add sensor.outdoor_kitchen_sensor_temperature -- OTHER house.
+  # (It also never drops below 8.6C overnight, so it is not outdoor air.)
   # ======================================================================
-  outdoor_temp_entity: sensor.aeco_1988_outdoor_temperature
+  outdoor_temp_entities:
+    - sensor.aeco_1988_outdoor_temperature                 # sun-loaded midday
+    - sensor.usl_environmental_temperature_3               # some direct sun
+    - sensor.mechanical_room_macon_heat_pump_controller_fcec_hp_1_outdoor_temperature
+    - sensor.mechanical_room_macon_heat_pump_controller_e540_hp_2_outdoor_temperature
+    # Updates only ~12x/day; the staleness guard below will usually exclude it,
+    # which is fine -- it votes when it is fresh.
+    - sensor.generac_2440728_outdoor_temperature_2
+  # Warn (but still act) if fewer than this many sensors are reporting fresh.
+  outdoor_min_sensors: 3
+  # A sensor older than this stops voting, so a frozen value cannot skew it.
+  outdoor_sensor_max_age_min: 60
+  # Readings outside this range are treated as faults and dropped.
+  outdoor_sane_min_c: -60.0
+  outdoor_sane_max_c: 60.0
   cooling_above_c: 22.0   # day-high >= this  => cooling behaviour
   heating_below_c: 12.0   # day-high <= this  => heating behaviour
                           # between the two   => shoulder (acts like heating)

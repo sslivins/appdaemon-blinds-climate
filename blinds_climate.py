@@ -84,6 +84,15 @@ def _angular_within(angle, center, half_width):
     return diff <= half_width
 
 
+def _median(vals):
+    """Median of a non-empty sequence. Even counts average the middle pair."""
+    s = sorted(vals)
+    if not s:
+        return None
+    mid = len(s) // 2
+    return s[mid] if len(s) % 2 else (s[mid - 1] + s[mid]) / 2.0
+
+
 class BlindsClimate(hass.Hass):
 
     def initialize(self):
@@ -148,7 +157,32 @@ class BlindsClimate(hass.Hass):
         # would disable the night-purge. Instead we classify from the day's
         # high = max(forecast high, highest reading in the last N hours,
         # current reading).
-        self.outdoor_temp_entity = self.args["outdoor_temp_entity"]
+        # Outdoor air temperature is read from SEVERAL sensors and combined
+        # with a MEDIAN. Every outdoor sensor here is sky-exposed, and solar
+        # loading is a one-sided error -- a sun-hit sensor reads high, never
+        # low. An average would inherit that bias; a median just outvotes the
+        # affected sensor regardless of how far off it is.
+        ents = self.args.get("outdoor_temp_entities")
+        if isinstance(ents, str):
+            ents = [ents]
+        if not ents:
+            single = self.args.get("outdoor_temp_entity")
+            ents = [single] if single else []
+        self.outdoor_temp_entities = [e for e in ents if e]
+        if not self.outdoor_temp_entities:
+            raise ValueError(
+                "blinds_climate: outdoor_temp_entities (or outdoor_temp_entity) is required"
+            )
+        # Retained for back-compat and logging.
+        self.outdoor_temp_entity = self.outdoor_temp_entities[0]
+        self.outdoor_min_sensors = int(self.args.get("outdoor_min_sensors", 2))
+        # A sensor that has not reported recently must not keep voting with a
+        # stale value (some of these update only a handful of times a day).
+        self.outdoor_max_age_s = float(
+            self.args.get("outdoor_sensor_max_age_min", 60)
+        ) * 60.0
+        self.outdoor_sane_min = float(self.args.get("outdoor_sane_min_c", -60.0))
+        self.outdoor_sane_max = float(self.args.get("outdoor_sane_max_c", 60.0))
         self.cooling_above_c = float(self.args.get("cooling_above_c", 22.0))
         self.heating_below_c = float(self.args.get("heating_below_c", 12.0))
         self.season_lookback_hours = float(self.args.get("season_lookback_hours", 24))
@@ -207,7 +241,7 @@ class BlindsClimate(hass.Hass):
             len(self.groups),
             total_covers,
             self.away_entity,
-            self.outdoor_temp_entity,
+            "median of %d sensor(s)" % len(self.outdoor_temp_entities),
             self.window_azimuth,
             self.azimuth_half_width,
             self.cooling_above_c,
@@ -239,6 +273,51 @@ class BlindsClimate(hass.Hass):
             return None if v is None else float(v)
         except (ValueError, TypeError):
             return None
+
+    def _fresh_float(self, entity, max_age_s):
+        """Numeric state, or None if missing, non-numeric, implausible or stale."""
+        try:
+            st = self.get_state(entity, attribute="all")
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(st, dict):
+            return None
+        raw = st.get("state")
+        if raw in (None, "unknown", "unavailable", ""):
+            return None
+        try:
+            v = float(raw)
+        except (ValueError, TypeError):
+            return None
+        if not (self.outdoor_sane_min <= v <= self.outdoor_sane_max):
+            self.log("Outdoor sensor %s out of range (%.1fC) - ignored",
+                     entity, v, level="WARNING")
+            return None
+        if max_age_s > 0:
+            ts = _parse_ts(st.get("last_updated") or st.get("last_changed"))
+            if ts is not None and (_time.time() - ts) > max_age_s:
+                return None
+        return v
+
+    def _outdoor_median(self):
+        """Median outdoor air temperature across all configured sensors."""
+        vals, used = [], []
+        for e in self.outdoor_temp_entities:
+            v = self._fresh_float(e, self.outdoor_max_age_s)
+            if v is not None:
+                vals.append(v)
+                used.append(e)
+        if not vals:
+            self.log("No outdoor sensor is reporting a usable value", level="WARNING")
+            return None
+        if len(vals) < self.outdoor_min_sensors:
+            # Still act, but say so -- with one sensor there is no outlier
+            # protection and a sun-loaded reading can drive the season again.
+            self.log("Outdoor median: only %d fresh sensor(s) of %d (%s); "
+                     "below outdoor_min_sensors=%d, outlier protection reduced",
+                     len(vals), len(self.outdoor_temp_entities), ", ".join(used),
+                     self.outdoor_min_sensors, level="WARNING")
+        return _median(vals)
 
     def _is_bright(self):
         """True if ambient light is at/above the sun_block lux gate.
@@ -318,7 +397,7 @@ class BlindsClimate(hass.Hass):
                 self._apply(desired, g["covers"])
 
     def _climate_context(self):
-        outdoor = self._float_state(self.outdoor_temp_entity)
+        outdoor = self._outdoor_median()
         if outdoor is None:
             return None
         # Record the live reading for the rolling observed-high window.
@@ -352,41 +431,77 @@ class BlindsClimate(hass.Hass):
         return max(v for (_, v) in self._temp_samples)
 
     def _seed_observed_high_from_history(self):
-        """Backfill the observed-high window from HA history (survives restarts)."""
-        try:
-            data = self.get_history(
-                entity_id=self.outdoor_temp_entity,
-                days=max(1, int(round(self.season_lookback_hours / 24.0))),
-            )
-        except Exception as e:  # noqa: BLE001
-            self.log("Season history seed failed: %s", e, level="WARNING")
-            return
-        rows = []
-        if isinstance(data, list):
-            for item in data:
-                if isinstance(item, list):
-                    rows.extend(item)
-                elif isinstance(item, dict):
-                    rows.append(item)
+        """Backfill the observed-high window from HA history (survives restarts).
+
+        Seeds from the MEDIAN ACROSS SENSORS AT EACH POINT IN TIME -- not from
+        a single sensor, and not from the median of each sensor's own maximum.
+        That ordering is the whole point: taking each sensor's max first would
+        let one sun-loaded sensor's midday spike set the day's high anyway.
+        """
+        days = max(1, int(round(self.season_lookback_hours / 24.0)))
         cutoff = _time.time() - self.season_lookback_hours * 3600.0
-        seeded = 0
-        for d in rows:
-            if not isinstance(d, dict):
-                continue
+
+        per = {}
+        for e in self.outdoor_temp_entities:
             try:
-                v = float(d.get("state"))
-            except (TypeError, ValueError):
+                data = self.get_history(entity_id=e, days=days)
+            except Exception as exc:  # noqa: BLE001
+                self.log("Season history seed failed for %s: %s", e, exc, level="WARNING")
                 continue
-            ts = _parse_ts(d.get("last_changed") or d.get("last_updated"))
-            if ts is None:
-                ts = _time.time()
-            if ts >= cutoff:
-                self._temp_samples.append((ts, v))
+            rows = []
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, list):
+                        rows.extend(item)
+                    elif isinstance(item, dict):
+                        rows.append(item)
+            pts = []
+            for d in rows:
+                if not isinstance(d, dict):
+                    continue
+                try:
+                    v = float(d.get("state"))
+                except (TypeError, ValueError):
+                    continue
+                if not (self.outdoor_sane_min <= v <= self.outdoor_sane_max):
+                    continue
+                ts = _parse_ts(d.get("last_changed") or d.get("last_updated"))
+                if ts is None or ts < cutoff:
+                    continue
+                pts.append((ts, v))
+            if pts:
+                pts.sort()
+                per[e] = pts
+
+        if not per:
+            self.log("Season seed: no usable history from any outdoor sensor",
+                     level="WARNING")
+            return
+
+        # Forward-fill each sensor onto the union timeline so sensors that
+        # report rarely still contribute between their own updates, then take
+        # the median at every step.
+        idx = {e: 0 for e in per}
+        last = {}
+        stamps = sorted({t for pts in per.values() for (t, _) in pts})
+        need = min(self.outdoor_min_sensors, len(per))
+        seeded = 0
+        for t in stamps:
+            for e, pts in per.items():
+                i = idx[e]
+                while i < len(pts) and pts[i][0] <= t:
+                    last[e] = pts[i][1]
+                    i += 1
+                idx[e] = i
+            vals = list(last.values())
+            if len(vals) >= need:
+                self._temp_samples.append((t, _median(vals)))
                 seeded += 1
+
         if seeded:
             self.log(
-                "Season seed: %d history sample(s), observed high=%.1fC",
-                seeded, self._observed_high(),
+                "Season seed: %d point(s) from %d sensor(s) [%s], observed high=%.1fC",
+                seeded, len(per), ", ".join(sorted(per)), self._observed_high(),
             )
 
     def _forecast_high(self):
@@ -394,25 +509,42 @@ class BlindsClimate(hass.Hass):
         if not self.forecast_high_entity:
             return None
         val, fetched = self._forecast_cache
-        if _time.time() - fetched < 3600.0:
+        age = _time.time() - fetched
+        # Successful lookups are cached for an hour; failures are retried sooner so a
+        # transient HA hiccup doesn't blind the season logic for a full hour.
+        if age < (3600.0 if val is not None else 300.0):
             return val
         high = None
         try:
+            # AppDaemon 4.5+ returns the full websocket envelope and injects
+            # "return_response" itself, so we must NOT pass return_result/return_response
+            # (they would be forwarded into service_data and rejected by HA).
+            # Payload lives at ["result"]["response"][<entity>]["forecast"].
             resp = self.call_service(
                 "weather/get_forecasts",
                 entity_id=self.forecast_high_entity,
                 type="daily",
-                return_result=True,
             )
             fc = None
             if isinstance(resp, dict):
-                ent = resp.get(self.forecast_high_entity, resp)
-                if isinstance(ent, dict):
-                    fc = ent.get("forecast")
+                if resp.get("success") is False:
+                    raise RuntimeError(resp.get("error") or "call rejected by Home Assistant")
+                payload = resp.get("result", resp)
+                if isinstance(payload, dict):
+                    payload = payload.get("response", payload)
+                if isinstance(payload, dict):
+                    ent = payload.get(self.forecast_high_entity, payload)
+                    if isinstance(ent, dict):
+                        fc = ent.get("forecast")
             if fc:
                 high = float(fc[0].get("temperature"))
+            else:
+                self.log("Forecast high: no forecast data in response for %s",
+                         self.forecast_high_entity, level="WARNING")
         except Exception as e:  # noqa: BLE001
-            self.log("Forecast high fetch failed: %s", e, level="DEBUG")
+            # Previously DEBUG, which hid a two-year-old breakage. Forecast lookahead is
+            # load-bearing for season selection, so a failure should be visible.
+            self.log("Forecast high fetch failed: %s", e, level="WARNING")
         self._forecast_cache = (high, _time.time())
         return high
 
