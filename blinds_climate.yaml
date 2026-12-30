@@ -7,7 +7,7 @@ blinds_climate:
   # Away gating -- the app ONLY moves blinds while this boolean is on, so it
   # never fights you when you're in the house.
   # ======================================================================
-  away_entity: input_boolean.home_away_mode_enabled
+  away_entity: binary_sensor.bdl_unoccupied
   away_state: "on"
 
   # ======================================================================
