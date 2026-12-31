@@ -15,15 +15,19 @@ with a large stretch of SSW-facing glass, but the logic is generic to any
 Covers are organised into **groups**, and every group has a **behaviour** for
 `home` and another for `away`. On a timer (default every 10 min) — and whenever
 the sun, the away switch, or the ambient-light sensor changes — the app decides
-an open/close target per group and only issues a command when the target
-differs from the last one it sent (so it never spams the Lutron hub).
+an open/close target per group. It sends a command when the target changes, and
+also when a cover has been moved away from its current target (for example by
+hand). So a manual move is undone at the next evaluation, unless the group's
+behaviour is in a no-op state (`manual`, or a privacy group inside its
+`close_after_sunset_minutes` hold). It never re-sends to a cover that is
+already in place, so it doesn't spam the Lutron hub.
 
 ### Behaviours
 
 | Behaviour | What it does |
 | --- | --- |
 | `climate` | Manage solar heat gain from the **day's high** (not the live temp). In the **cooling** season, block sun during the day and (optionally) night-purge heat through the glass; in **heating**/**shoulder**, capture solar gain when the sun is on that group's glass and the sky is clear enough, and insulate otherwise. |
-| `privacy` | Open when the sun is up (after a configurable morning floor so a 4:30 am sunrise doesn't fling them open), close when the sun is down. |
+| `privacy` | Open when the sun is up (after a configurable morning floor so a 4:30 am sunrise doesn't fling them open), close when the sun is down. A group can set `close_after_sunset_minutes` to close that long after **today's** sunset instead. In between, its covers are left alone. A close that falls after midnight still happens, and the covers stay closed until the morning open. |
 | `sun_block` | Close when direct sun is on the SSW glass **and it's genuinely bright out** (see the illuminance gate below); otherwise stay open. |
 | `manual` | Never touched — fully occupant-controlled. |
 
@@ -106,7 +110,7 @@ The shipped config documents every key inline. The headline ones:
 
 | Key | What it is |
 | --- | --- |
-| `groups` | List of `{name, covers, home_behavior, away_behavior}`, plus optional per-group `window_azimuth`/`azimuth_half_width`/`min_elevation`. |
+| `groups` | List of `{name, covers, home_behavior, away_behavior}`, plus optional per-group `window_azimuth`/`azimuth_half_width`/`min_elevation`, and `close_after_sunset_minutes` (privacy only, default 0 = close at sun-down). |
 | `away_entity` | Entity whose `on` state means "away". |
 | `outdoor_temp_entity` | Outdoor temperature sensor for season detection. |
 | `forecast_high_entity` | Weather entity supplying the forecast daily high. |
@@ -119,6 +123,19 @@ The shipped config documents every key inline. The headline ones:
 | `privacy_open_not_before` | Morning floor before which `privacy` covers stay closed. |
 | `evaluate_interval_minutes` | Re-evaluation cadence (default 10). |
 | `dry_run` | Log decisions without commanding the covers. |
+
+## Tests
+
+`tests/` holds pytest unit tests for the decision logic. If AppDaemon isn't
+installed, a minimal stub stands in for it. `tests/test_scheduler_sun.py` drives
+the real AppDaemon scheduler's sunrise/sunset, so it only runs where AppDaemon
+is installed (for example, in the `acockburn/appdaemon` image); elsewhere it is
+skipped:
+
+```sh
+pip install pytest pyyaml
+python -m pytest -v
+```
 
 ## Logging
 
