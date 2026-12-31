@@ -55,12 +55,30 @@ def _at(season, hh, mm, day=0):
     return dt.datetime.combine(d, T(hh, mm), TZ)
 
 
+class FixtureSun:
+    """Fixed sunrise/sunset clock times every day (fixed UTC-7)."""
+
+    tz = TZ
+
+    def __init__(self, season):
+        self.season = season
+
+    def event(self, which, now, days_offset=0):
+        d = now.astimezone(self.tz).date() + dt.timedelta(days=days_offset)
+        return dt.datetime.combine(d, self.season[which], self.tz)
+
+
 class FakeApp(BlindsClimate):
-    """BlindsClimate with the AppDaemon API replaced by an in-memory HA."""
+    """BlindsClimate with the AppDaemon API replaced by an in-memory HA.
+
+    `season` is a fixture dict (fixed sun times) or any object with
+    `tz` and `event(which, now, days_offset)`, e.g. the real AppDaemon
+    scheduler wrapper in test_scheduler_sun.py.
+    """
 
     def __init__(self, season, now, args=None, away=False, elevation=None):
         self.args = args if args is not None else _shipped_args()
-        self.season = season
+        self.sun = FixtureSun(season) if isinstance(season, dict) else season
         self.calls = []
         self.logs = []
         self.states = {
@@ -75,20 +93,16 @@ class FakeApp(BlindsClimate):
     def listen_state(self, *a, **k): pass
     def get_history(self, *a, **k): return []
     def log(self, msg, *a, **k): self.logs.append(msg % a if a else msg)
-    def time(self): return self.now.time()
+    def time(self): return self.now.astimezone(self.sun.tz).time()
     def datetime(self, aware=False): return self.now
-
-    def _sun_event(self, which, days_offset):
-        d = self.now.date() + dt.timedelta(days=days_offset)
-        return dt.datetime.combine(d, self.season[which], TZ)
 
     def sunrise(self, aware=False, today=False, days_offset=0):
         assert today, "must ask for today's sunrise"
-        return self._sun_event("sunrise", days_offset)
+        return self.sun.event("sunrise", self.now, days_offset)
 
     def sunset(self, aware=False, today=False, days_offset=0):
         assert today, "must ask for today's sunset (next_setting jumps a day)"
-        return self._sun_event("sunset", days_offset)
+        return self.sun.event("sunset", self.now, days_offset)
 
     def call_service(self, service, **kw):
         if service.startswith("cover/"):
@@ -111,10 +125,11 @@ class FakeApp(BlindsClimate):
 
     # --- helpers ---
     def set_now(self, now, elevation=None):
-        """Move the clock; elevation defaults to +/-10 from the fixture times."""
+        """Move the clock; elevation defaults to +/-10 from today's events."""
         self.now = now
         if elevation is None:
-            up = self.season["sunrise"] <= now.time() < self.season["sunset"]
+            up = (self.sun.event("sunrise", now) <= now
+                  < self.sun.event("sunset", now))
             elevation = 10.0 if up else -10.0
         self.states["sun.sun"]["elevation"] = elevation
 
@@ -157,12 +172,47 @@ def test_decide_privacy_default_closes_at_sun_down():
     assert _bare()._decide("privacy", False, False, None)[0] == "close"
 
 
-def test_decide_privacy_holds_when_close_not_due():
-    assert _bare()._decide("privacy", False, False, None, close_due=False)[0] is None
+def test_decide_privacy_holds_in_sunset_window_when_sun_down():
+    assert _bare()._decide("privacy", False, False, None, sunset_hold=True)[0] is None
 
 
-def test_decide_privacy_close_due_ignored_while_sun_up():
-    assert _bare()._decide("privacy", True, False, None, close_due=False)[0] == "open"
+def test_decide_privacy_holds_in_sunset_window_even_if_sun_up():
+    """The hold is checked before the open path, not only when sun is down."""
+    assert _bare()._decide("privacy", True, False, None, sunset_hold=True)[0] is None
+    assert _bare()._decide("privacy", True, False, None, False,
+                           sunset_hold=True)[0] is None
+
+
+# ---------------------------------------------------------------------------
+# Regression: clock and elevation set independently (review of 71af917)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("elevation", [0.3, 2.0, -0.3, -10.0])
+@pytest.mark.parametrize("hh, mm", [(17, 0), (17, 10), (18, 30), (19, 59)])
+def test_fresh_start_in_sunset_window_never_moves_living_room(hh, mm, elevation):
+    """Inside sunset..sunset+180 the living room gets NO command, whatever HA's
+    (possibly stale) elevation says -- e.g. 17:10 with elevation +0.3."""
+    app = FakeApp(WINTER, _at(WINTER, hh, mm), elevation=elevation)
+    assert app.actions_for(LIVING) == set()
+    assert app.actions_for(OFFICE) == set()
+
+
+def test_stale_positive_elevation_after_sunset_does_not_reopen_manual_close():
+    app = FakeApp(WINTER, _at(WINTER, 16, 50), elevation=1.0)
+    assert app.actions_for(LIVING) == {"open"}
+    for c in LIVING:                     # someone closes them by hand
+        app.states[c] = "closed"
+    app.tick(_at(WINTER, 17, 10), elevation=0.3)   # stale sample after sunset
+    assert app.actions_for(LIVING) == set()
+    app.tick(_at(WINTER, 17, 20), elevation=-2.0)
+    assert app.actions_for(LIVING) == set()
+
+
+def test_kitchen_offset_zero_still_follows_elevation_only():
+    """Kitchen keeps today's behaviour: elevation alone decides."""
+    app = FakeApp(WINTER, _at(WINTER, 17, 10), elevation=0.3)
+    assert app.actions_for(KITCHEN) == {"open"}
+    app = FakeApp(WINTER, _at(WINTER, 16, 57), elevation=-0.2)
+    assert app.actions_for(KITCHEN) == {"close"}
 
 
 # ---------------------------------------------------------------------------

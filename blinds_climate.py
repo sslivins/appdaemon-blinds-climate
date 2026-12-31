@@ -449,13 +449,16 @@ class BlindsClimate(hass.Hass):
                     azimuth, g["window_azimuth"], g["azimuth_half_width"]
                 )
             )
-            # privacy with a sunset offset: is the delayed close due yet?
-            close_due = True
-            if behavior == "privacy" and not sun_up:
-                close_due = self._privacy_close_due(g["close_after_sunset_minutes"])
+            # privacy with a sunset offset: inside the post-sunset hold?
+            # Checked whatever the elevation says (clock-based window).
+            sunset_hold = False
+            if behavior == "privacy":
+                sunset_hold = self._privacy_sunset_hold(
+                    g["close_after_sunset_minutes"], sun_up
+                )
             desired, why = self._decide(
                 behavior, sun_up, in_arc, climate, privacy_open_allowed, bright,
-                clear, close_due,
+                clear, sunset_hold,
             )
             reason = "%s/%s/%s: %s -> %s" % (
                 mode, g["name"], behavior, why,
@@ -649,38 +652,45 @@ class BlindsClimate(hass.Hass):
             return self.sunset(aware=True, today=True, days_offset=-1)
         return self.sunset(aware=True, today=True)
 
-    def _privacy_close_due(self, minutes):
-        """True once `minutes` have passed since the sunset starting tonight.
+    def _privacy_sunset_hold(self, minutes, sun_up):
+        """True while privacy must leave the covers alone (no command at all).
 
-        0 => always due (close at sun-down, the original behaviour). If the
-        sunset time can't be computed, fall back to closing (privacy first).
+        The hold runs from sunset until sunset + `minutes`, by the CLOCK, so a
+        stale or still-positive elevation sample can't take the open path.
+        It also starts early if the elevation already says the sun is down a
+        few minutes before astral sunset. 0 => no hold (close at sun-down, the
+        original behaviour). If the sunset time can't be computed, there is
+        no hold either, so privacy falls back to closing at sun-down.
         """
         if minutes <= 0:
-            return True
+            return False
         try:
             now = self.datetime(aware=True)
             last = self._last_sunset(now)
         except Exception as e:  # noqa: BLE001
-            self.log("privacy: sunset time unavailable (%s), closing now", e,
+            self.log("privacy: sunset time unavailable (%s), no sunset hold", e,
                      level="WARNING")
-            return True
-        return now >= last + _dt.timedelta(minutes=minutes)
+            return False
+        if now >= last + _dt.timedelta(minutes=minutes):
+            return False
+        return now >= last or not sun_up
 
     def _decide(self, behavior, sun_up, in_arc, climate,
                 privacy_open_allowed=True, bright=True, clear=True,
-                close_due=True):
+                sunset_hold=False):
         """Return (desired, why). desired is 'open'/'close' or None (no action).
 
-        `close_due` (privacy only): False while the sun is down but the
-        group's close_after_sunset_minutes hasn't elapsed yet -> hold.
+        `sunset_hold` (privacy only): True between sunset and sunset + the
+        group's close_after_sunset_minutes -> no command, whatever the sun
+        elevation says. Checked before both the open and the close path.
         """
         if behavior == "manual":
             return None, "manual (occupant controlled)"
 
         if behavior == "privacy":
+            if sunset_hold:
+                return None, "privacy: after sunset, holding until close_after_sunset_minutes"
             if not sun_up:
-                if not close_due:
-                    return None, "privacy: sun down, waiting for close_after_sunset_minutes"
                 return "close", "privacy: sun down, close for privacy"
             if not privacy_open_allowed:
                 return "close", "privacy: before morning open floor, stay closed"
