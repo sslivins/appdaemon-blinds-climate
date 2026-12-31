@@ -50,6 +50,20 @@ def _shipped_args():
         return yaml.safe_load(f)["blinds_climate"]
 
 
+def _lr_args(minutes):
+    """Shipped config with the living room's offset overridden. The offset
+    logic (no-op window, after-midnight close) is tested with 180 so it
+    crosses midnight in summer; the shipped value is tested separately."""
+    args = _shipped_args()
+    for g in args["groups"]:
+        if g["name"] == "living_room":
+            g["close_after_sunset_minutes"] = minutes
+    return args
+
+
+A180 = _lr_args(180)
+
+
 def _at(season, hh, mm, day=0):
     d = season["date"] + dt.timedelta(days=day)
     return dt.datetime.combine(d, T(hh, mm), TZ)
@@ -155,7 +169,7 @@ def test_shipped_config_groups():
     assert "living_office" not in groups
     lr, off, kit = groups["living_room"], groups["office"], groups["kitchen"]
     assert (lr["home_behavior"], lr["away_behavior"]) == ("privacy", "climate")
-    assert lr["close_after_sunset_minutes"] == 180
+    assert lr["close_after_sunset_minutes"] == 30
     assert sorted(lr["covers"]) == sorted(LIVING)
     assert (off["home_behavior"], off["away_behavior"]) == ("manual", "climate")
     assert sorted(off["covers"]) == sorted(OFFICE)
@@ -191,13 +205,13 @@ def test_decide_privacy_holds_in_sunset_window_even_if_sun_up():
 def test_fresh_start_in_sunset_window_never_moves_living_room(hh, mm, elevation):
     """Inside sunset..sunset+180 the living room gets NO command, whatever HA's
     (possibly stale) elevation says -- e.g. 17:10 with elevation +0.3."""
-    app = FakeApp(WINTER, _at(WINTER, hh, mm), elevation=elevation)
+    app = FakeApp(WINTER, _at(WINTER, hh, mm), args=A180, elevation=elevation)
     assert app.actions_for(LIVING) == set()
     assert app.actions_for(OFFICE) == set()
 
 
 def test_stale_positive_elevation_after_sunset_does_not_reopen_manual_close():
-    app = FakeApp(WINTER, _at(WINTER, 16, 50), elevation=1.0)
+    app = FakeApp(WINTER, _at(WINTER, 16, 50), args=A180, elevation=1.0)
     assert app.actions_for(LIVING) == {"open"}
     for c in LIVING:                     # someone closes them by hand
         app.states[c] = "closed"
@@ -231,7 +245,7 @@ def test_kitchen_offset_zero_still_follows_elevation_only():
 )
 def test_winter_fresh_start(hh, mm, kitchen, living):
     """Also covers a restart mid-evening: the rule is evaluated from scratch."""
-    app = FakeApp(WINTER, _at(WINTER, hh, mm))
+    app = FakeApp(WINTER, _at(WINTER, hh, mm), args=A180)
     assert app.actions_for(KITCHEN) == kitchen
     assert app.actions_for(LIVING) == living
     assert app.actions_for(OFFICE) == set()
@@ -241,13 +255,17 @@ def test_elevation_below_zero_just_before_astral_sunset_is_not_yesterday():
     """Elevation crosses 0 a few minutes before astral sunset (-0.833 deg).
     That gap must count from TODAY's sunset, not yesterday's (which would
     make the 180-min close look long overdue and close immediately)."""
-    app = FakeApp(WINTER, _at(WINTER, 16, 57), elevation=-0.2)
+    app = FakeApp(WINTER, _at(WINTER, 16, 57), args=A180, elevation=-0.2)
     assert app.actions_for(KITCHEN) == {"close"}
     assert app.actions_for(LIVING) == set()
 
 
-def test_winter_night_sequence():
-    app = FakeApp(WINTER, _at(WINTER, 15, 0))
+@pytest.mark.parametrize("args, living_close", [
+    (None, (17, 30)),   # shipped: 30 min after the 17:00 sunset
+    (A180, (20, 0)),
+])
+def test_winter_night_sequence(args, living_close):
+    app = FakeApp(WINTER, _at(WINTER, 15, 0), args=args)
     assert app.actions_for(LIVING) == {"open"}
     first_close = {}
     opened_overnight = []
@@ -264,7 +282,7 @@ def test_winter_night_sequence():
         assert app.actions_for(OFFICE) == set()
         t += dt.timedelta(minutes=10)
     assert first_close["kitchen"] == _at(WINTER, 17, 0)
-    assert first_close["living"] == _at(WINTER, 20, 0)
+    assert first_close["living"] == _at(WINTER, *living_close)
     # Both reopen once, at sunrise (08:40, after the 07:00 floor).
     assert opened_overnight == [("kitchen", _at(WINTER, 8, 40, day=1)),
                                 ("living", _at(WINTER, 8, 40, day=1))]
@@ -286,13 +304,13 @@ def test_winter_night_sequence():
     ],
 )
 def test_summer_fresh_start(hh, mm, day, living):
-    app = FakeApp(SUMMER, _at(SUMMER, hh, mm, day=day))
+    app = FakeApp(SUMMER, _at(SUMMER, hh, mm, day=day), args=A180)
     assert app.actions_for(LIVING) == living
     assert app.actions_for(OFFICE) == set()
 
 
 def test_summer_night_sequence():
-    app = FakeApp(SUMMER, _at(SUMMER, 20, 0))
+    app = FakeApp(SUMMER, _at(SUMMER, 20, 0), args=A180)
     assert app.actions_for(LIVING) == {"open"}
     events = []
     t = _at(SUMMER, 20, 10)
@@ -305,6 +323,36 @@ def test_summer_night_sequence():
     # Closes at 00:20 (first tick >= 00:15), stays closed through 03:00 and
     # the 05:00 sunrise, opens at 07:00 (the floor).
     assert events == [("close", _at(SUMMER, 0, 20, day=1)),
+                      ("open", _at(SUMMER, 7, 0, day=1))]
+
+
+@pytest.mark.parametrize(
+    "hh, mm, living",
+    [
+        (17, 5, set()),         # sunset + 5 min -> hold
+        (17, 25, set()),        # sunset + 25 min -> hold
+        (17, 35, {"close"}),    # sunset + 35 min -> close
+        (23, 0, {"close"}),
+    ],
+)
+def test_shipped_winter_fresh_start(hh, mm, living):
+    """Shipped config: the living room closes 30 min after sunset."""
+    app = FakeApp(WINTER, _at(WINTER, hh, mm))
+    assert app.actions_for(LIVING) == living
+    assert app.actions_for(OFFICE) == set()
+
+
+def test_shipped_summer_night_sequence():
+    """Shipped config in summer: closes 21:50 (first tick >= 21:15 + 30),
+    opens at the 07:00 floor."""
+    app = FakeApp(SUMMER, _at(SUMMER, 20, 0))
+    events = []
+    t = _at(SUMMER, 20, 10)
+    while t <= _at(SUMMER, 9, 0, day=1):
+        app.tick(t)
+        events += [(a, t) for a in sorted(app.actions_for(LIVING))]
+        t += dt.timedelta(minutes=10)
+    assert events == [("close", _at(SUMMER, 21, 50)),
                       ("open", _at(SUMMER, 7, 0, day=1))]
 
 
