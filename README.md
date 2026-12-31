@@ -15,8 +15,12 @@ with a large stretch of SSW-facing glass, but the logic is generic to any
 Covers are organised into **groups**, and every group has a **behaviour** for
 `home` and another for `away`. On a timer (default every 10 min) — and whenever
 the sun, the away switch, or the ambient-light sensor changes — the app decides
-an open/close target per group and only issues a command when the target
-differs from the last one it sent (so it never spams the Lutron hub).
+an open/close target per group. It sends a command when the target changes, and
+also when a cover has been moved away from its current target (for example by
+hand). So a manual move is undone at the next evaluation, unless the group's
+behaviour is in a no-op state (`manual`, or a privacy group inside its
+`close_after_sunset_minutes` hold). It never re-sends to a cover that is
+already in place, so it doesn't spam the Lutron hub.
 
 ### Behaviours
 
@@ -123,7 +127,10 @@ The shipped config documents every key inline. The headline ones:
 ## Tests
 
 `tests/` holds pytest unit tests for the decision logic. If AppDaemon isn't
-installed, a minimal stub stands in for it:
+installed, a minimal stub stands in for it. `tests/test_scheduler_sun.py` drives
+the real AppDaemon scheduler's sunrise/sunset, so it only runs where AppDaemon
+is installed (for example, in the `acockburn/appdaemon` image); elsewhere it is
+skipped:
 
 ```sh
 pip install pytest pyyaml
