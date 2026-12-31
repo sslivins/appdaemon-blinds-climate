@@ -18,7 +18,10 @@ depending on whether the house is in AWAY or HOME mode:
                  Shoulder season -> same as heating.
 
     privacy    Open while the sun is up, close once it is down (so neighbours
-               can't see in after dark). Season-independent.
+               can't see in after dark). Season-independent. A group may set
+               ``close_after_sunset_minutes`` to close that long after today's
+               sunset instead (no-op in between; a close past midnight still
+               happens and the covers stay closed until the morning open).
 
     sun_block  Close when direct sun is on the SSW glass (sun up & within the
                azimuth arc), open otherwise. Blocks glare/heat year-round.
@@ -26,8 +29,8 @@ depending on whether the house is in AWAY or HOME mode:
     manual     Do nothing -- leave those covers to the occupants.
 
 Typical setup: AWAY = ``climate`` for every group (whole-house energy mode),
-HOME = per-room comfort/privacy (e.g. kitchen=privacy, living/office=sun_block,
-bedrooms=manual).
+HOME = per-room comfort/privacy (e.g. kitchen=privacy, living_room=privacy
+closing 3 h after sunset, office/bedrooms=manual).
 
 Season is classified from an **outdoor temperature** sensor (configurable),
 because the AC holds the *indoor* temperature roughly constant in summer.
@@ -117,6 +120,11 @@ class BlindsClimate(hass.Hass):
                         "window_azimuth": g.get("window_azimuth"),
                         "azimuth_half_width": g.get("azimuth_half_width"),
                         "min_elevation": g.get("min_elevation"),
+                        # privacy only: close this long after today's sunset
+                        # instead of at sun-down (0 = at sun-down).
+                        "close_after_sunset_minutes": float(
+                            g.get("close_after_sunset_minutes") or 0
+                        ),
                     }
                 )
         else:
@@ -127,6 +135,7 @@ class BlindsClimate(hass.Hass):
                     "covers": _as_list(self.args.get("covers")),
                     "home": "manual",
                     "away": "climate",
+                    "close_after_sunset_minutes": 0.0,
                 }
             )
         # Validate behaviors; unknown -> manual (safe no-op).
@@ -440,9 +449,13 @@ class BlindsClimate(hass.Hass):
                     azimuth, g["window_azimuth"], g["azimuth_half_width"]
                 )
             )
+            # privacy with a sunset offset: is the delayed close due yet?
+            close_due = True
+            if behavior == "privacy" and not sun_up:
+                close_due = self._privacy_close_due(g["close_after_sunset_minutes"])
             desired, why = self._decide(
                 behavior, sun_up, in_arc, climate, privacy_open_allowed, bright,
-                clear,
+                clear, close_due,
             )
             reason = "%s/%s/%s: %s -> %s" % (
                 mode, g["name"], behavior, why,
@@ -624,14 +637,50 @@ class BlindsClimate(hass.Hass):
             return True
         return now >= self.privacy_open_not_before
 
+    def _last_sunset(self, now):
+        """The sunset that started the current night (or today's, in daytime).
+
+        Before today's sunrise (i.e. after midnight) that is YESTERDAY's
+        sunset. Otherwise it is TODAY's sunset (even if still a few minutes
+        ahead: elevation crosses sun_down_elevation before astral sunset).
+        sun.sun next_setting can't be used: it jumps to tomorrow at sunset.
+        """
+        if now < self.sunrise(aware=True, today=True):
+            return self.sunset(aware=True, today=True, days_offset=-1)
+        return self.sunset(aware=True, today=True)
+
+    def _privacy_close_due(self, minutes):
+        """True once `minutes` have passed since the sunset starting tonight.
+
+        0 => always due (close at sun-down, the original behaviour). If the
+        sunset time can't be computed, fall back to closing (privacy first).
+        """
+        if minutes <= 0:
+            return True
+        try:
+            now = self.datetime(aware=True)
+            last = self._last_sunset(now)
+        except Exception as e:  # noqa: BLE001
+            self.log("privacy: sunset time unavailable (%s), closing now", e,
+                     level="WARNING")
+            return True
+        return now >= last + _dt.timedelta(minutes=minutes)
+
     def _decide(self, behavior, sun_up, in_arc, climate,
-                privacy_open_allowed=True, bright=True, clear=True):
-        """Return (desired, why). desired is 'open'/'close' or None (no action)."""
+                privacy_open_allowed=True, bright=True, clear=True,
+                close_due=True):
+        """Return (desired, why). desired is 'open'/'close' or None (no action).
+
+        `close_due` (privacy only): False while the sun is down but the
+        group's close_after_sunset_minutes hasn't elapsed yet -> hold.
+        """
         if behavior == "manual":
             return None, "manual (occupant controlled)"
 
         if behavior == "privacy":
             if not sun_up:
+                if not close_due:
+                    return None, "privacy: sun down, waiting for close_after_sunset_minutes"
                 return "close", "privacy: sun down, close for privacy"
             if not privacy_open_allowed:
                 return "close", "privacy: before morning open floor, stay closed"

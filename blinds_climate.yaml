@@ -15,7 +15,11 @@ blinds_climate:
   # Groups -- each group is a set of covers plus a BEHAVIOR to use in AWAY mode
   # and one to use in HOME mode. Behaviors:
   #   climate    seasonal energy logic (block/collect solar gain, night purge)
-  #   privacy    open while the sun is up, close once it's down
+  #   privacy    open while the sun is up, close once it's down. Optional
+  #              per-group close_after_sunset_minutes: close that long after
+  #              today's sunset instead (leave the covers alone in between; a
+  #              close past midnight still happens, then they stay closed
+  #              until the morning open). Default 0 = close at sun-down.
   #   sun_block  close when direct sun is on the SSW glass, else open
   #   manual     do nothing (leave those covers to the occupants)
   #
@@ -33,12 +37,18 @@ blinds_climate:
         - cover.kitchen_right_window
         - cover.basement_game_area_small_window
 
-    - name: living_office       # occupant-controlled when home (was sun_block;
-      home_behavior: manual     # sun_block reopened shades after dark, overriding
-      away_behavior: climate    # a manual close -- see 2026-09-23)
+    - name: living_room         # privacy like the kitchen, but closes 3 h after
+      home_behavior: privacy    # today's sunset (~20:00 winter, ~00:15 summer)
+      away_behavior: climate    # instead of at sun-down (Stefan, issue #2)
+      close_after_sunset_minutes: 180
       covers:
         - cover.living_room_large_window_shade
         - cover.living_room_small_window
+
+    - name: office              # occupant-controlled when home (was sun_block;
+      home_behavior: manual     # sun_block reopened shades after dark, overriding
+      away_behavior: climate    # a manual close -- see 2026-09-23)
+      covers:
         - cover.office_large_window_shades
         - cover.office_small_window
 
@@ -188,10 +198,11 @@ blinds_climate:
   night_purge_min_delta_c: 2.0
 
   # ======================================================================
-  # Privacy morning floor -- don't OPEN the `privacy` covers (kitchen + game
-  # area) before this local time, even if the sun is already up. Summer sunrise
-  # can be ~04:30, which is too early to expose the house. Set to null to
-  # disable. (Only affects the privacy behavior; sun_block/climate ignore it.)
+  # Privacy morning floor -- don't OPEN the `privacy` covers (kitchen, game
+  # area, living room) before this local time, even if the sun is already up.
+  # Summer sunrise can be ~04:30, which is too early to expose the house. Set
+  # to null to disable. (Only affects the privacy behavior; sun_block/climate
+  # ignore it.)
   # ======================================================================
   privacy_open_not_before: "07:00"
 
