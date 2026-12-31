@@ -37,10 +37,10 @@ blinds_climate:
         - cover.kitchen_right_window
         - cover.basement_game_area_small_window
 
-    - name: living_room         # privacy like the kitchen, but closes 3 h after
-      home_behavior: privacy    # today's sunset (~20:00 winter, ~00:15 summer)
-      away_behavior: climate    # instead of at sun-down (Stefan, issue #2)
-      close_after_sunset_minutes: 180
+    - name: living_room         # privacy like the kitchen, but closes 30 min
+      home_behavior: privacy    # after today's sunset, when it's dark (Stefan
+      away_behavior: climate    # on site: dark ~25 min after sunset; issue #2)
+      close_after_sunset_minutes: 30
       covers:
         - cover.living_room_large_window_shade
         - cover.living_room_small_window

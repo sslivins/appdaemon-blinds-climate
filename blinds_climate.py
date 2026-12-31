@@ -30,7 +30,7 @@ depending on whether the house is in AWAY or HOME mode:
 
 Typical setup: AWAY = ``climate`` for every group (whole-house energy mode),
 HOME = per-room comfort/privacy (e.g. kitchen=privacy, living_room=privacy
-closing 3 h after sunset, office/bedrooms=manual).
+closing 30 min after sunset, office/bedrooms=manual).
 
 Season is classified from an **outdoor temperature** sensor (configurable),
 because the AC holds the *indoor* temperature roughly constant in summer.
