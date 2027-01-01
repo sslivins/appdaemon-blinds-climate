@@ -15,12 +15,11 @@ with a large stretch of SSW-facing glass, but the logic is generic to any
 Covers are organised into **groups**, and every group has a **behaviour** for
 `home` and another for `away`. On a timer (default every 10 min) — and whenever
 the sun, the away switch, or the ambient-light sensor changes — the app decides
-an open/close target per group. It sends a command when the target changes, and
-also when a cover has been moved away from its current target (for example by
-hand). So a manual move is undone at the next evaluation, unless the group's
-behaviour is in a no-op state (`manual`, or a privacy group inside its
-`close_after_sunset_minutes` hold). It never re-sends to a cover that is
-already in place, so it doesn't spam the Lutron hub.
+an open/close target per group. It sends a command only when the target changes.
+Manual adjustments, including partial positions, take precedence until the
+next automatic open/close target; periodic checks do not undo them. Privacy
+groups also preserve existing positions when the app starts or reloads, then
+resume at the next target change. Covers already at the target are not moved.
 
 ### Behaviours
 

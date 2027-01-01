@@ -258,6 +258,7 @@ class BlindsClimate(hass.Hass):
 
         # Remember the last desired action per cover so we only act on change.
         self._last_desired = {}
+        self._initial_evaluation = True
         # Log a group's reason line only when it changes.
         self._last_group_reason = {}
         # Log the "sun/away unavailable" idle reason only when it changes.
@@ -476,7 +477,11 @@ class BlindsClimate(hass.Hass):
                 )
                 self._last_group_reason[g["name"]] = reason
             if desired:
-                self._apply(desired, g["covers"])
+                self._apply(
+                    desired, g["covers"],
+                    preserve_existing=self._initial_evaluation and behavior == "privacy",
+                )
+        self._initial_evaluation = False
 
     def _climate_context(self):
         outdoor = self._outdoor_median()
@@ -734,22 +739,35 @@ class BlindsClimate(hass.Hass):
         return (indoor - outdoor) >= self.night_purge_min_delta_c
 
     # -- actuation -----------------------------------------------------------
-    def _apply(self, desired, covers):
+    def _apply(self, desired, covers, preserve_existing=False):
         service = "cover/open_cover" if desired == "open" else "cover/close_cover"
         for cover in covers:
-            if self._last_desired.get(cover) == desired and self._already(cover, desired):
+            if self._last_desired.get(cover) == desired:
                 continue
-            self._last_desired[cover] = desired
+            state = str(self.get_state(cover))
+            # A reload must not undo an occupant's position in this schedule.
+            if preserve_existing and state in {"open", "closed", "opening", "closing"}:
+                self._last_desired[cover] = desired
+                continue
+            if state in {"unknown", "unavailable"}:
+                continue
+            if self._already(cover, desired):
+                self._last_desired[cover] = desired
+                continue
             if self.dry_run:
+                self._last_desired[cover] = desired
                 self.log("[dry_run] would %s %s", desired, cover)
                 continue
             self.log("%s %s", desired, cover)
             self.call_service(service, entity_id=cover)
+            self._last_desired[cover] = desired
 
     def _already(self, cover, desired):
         """Best-effort check that the cover is already in the desired position."""
         state = str(self.get_state(cover))
         pos = self._float_state_attr(cover, "current_position")
+        if pos is not None:
+            return pos >= 99 if desired == "open" else pos <= 1
         if desired == "open":
-            return state == "open" or (pos is not None and pos >= 99)
-        return state == "closed" or (pos is not None and pos <= 1)
+            return state == "open"
+        return state == "closed"
